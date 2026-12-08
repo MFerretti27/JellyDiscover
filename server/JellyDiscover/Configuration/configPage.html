@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <title>JellyDiscover</title>
+</head>
+<body>
+    <div id="jellyDiscoverConfigurationPage" data-role="page" class="page type-interior pluginConfigurationPage">
+        <div data-role="content">
+            <div class="content-primary">
+                <h1>JellyDiscover search filters</h1>
+                <p id="jellyDiscoverReorderHelp">Choose which buttons everyone sees. Drag a handle to reorder, or focus it and use the Up / Down arrow keys. Save to apply changes.</p>
+                <p>Hiding every filter restores native search.</p>
+                <form id="jellyDiscoverSettingsForm">
+                    <fieldset id="jellyDiscoverSettingsFields" disabled>
+                        <legend>Search buttons</legend>
+                        <div id="jellyDiscoverFilterRows"></div>
+                    </fieldset>
+                    <fieldset id="jellyDiscoverBehaviorFields" disabled style="margin-top: 1.5em;">
+                        <legend>Selection behavior</legend>
+                        <p><label for="jellyDiscoverDefaultSelection">Default selection</label>
+                            <select id="jellyDiscoverDefaultSelection">
+                                <option value="Title" selected>Title</option>
+                                <option value="Genre">Genre</option>
+                                <option value="Tag">Tag</option>
+                                <option value="Actor">Actor</option>
+                                <option value="Director">Director</option>
+                                <option value="Studio">Studio</option>
+                                <option value="Collection">Collection</option>
+                                <option value="Artist">Artist</option>
+                                <option value="Album">Album</option>
+                                <option value="Language">Language</option>
+                            </select>
+                        </p>
+                        <p>The default is selected when Search opens. If hidden, the first visible filter is selected. With all filters hidden, nothing is selected.</p>
+                        <p><label><input id="jellyDiscoverAllowMultiple" type="checkbox" checked> Allow multiple filter selections</label></p>
+                        <p><label for="jellyDiscoverMatchMode">Combine selected filters using</label>
+                            <select id="jellyDiscoverMatchMode">
+                                <option value="OR">OR - match any selected field</option>
+                                <option value="AND">AND - match every selected field</option>
+                            </select>
+                        </p>
+                        <p>The same search text is used for each field. With single selection, only one field is searched.</p>
+                    </fieldset>
+                </form>
+                <p id="jellyDiscoverSettingsStatus" role="status" aria-live="polite"></p>
+                <button id="jellyDiscoverSave" is="emby-button" type="submit" form="jellyDiscoverSettingsForm" class="raised button-submit" disabled>
+                    <span>Save</span>
+                </button>
+            </div>
+        </div>
+        <script>
+            (function () {
+                "use strict";
+                const page = document.querySelector("#jellyDiscoverConfigurationPage");
+                const form = page.querySelector("#jellyDiscoverSettingsForm");
+                const fields = page.querySelector("#jellyDiscoverSettingsFields");
+                const behaviorFields = page.querySelector("#jellyDiscoverBehaviorFields");
+                const rows = page.querySelector("#jellyDiscoverFilterRows");
+                const status = page.querySelector("#jellyDiscoverSettingsStatus");
+                const save = page.querySelector("#jellyDiscoverSave");
+                const allowMultiple = page.querySelector("#jellyDiscoverAllowMultiple");
+                const matchMode = page.querySelector("#jellyDiscoverMatchMode");
+                const defaultSelection = page.querySelector("#jellyDiscoverDefaultSelection");
+                allowMultiple.addEventListener("change", () => {
+                    matchMode.disabled = !allowMultiple.checked;
+                });
+                const allowed = ["Title", "Genre", "Tag", "Actor", "Director", "Studio", "Collection", "Artist", "Album", "Language"];
+                let configuration;
+                let controller;
+                let generation = 0;
+                let drag;
+
+                async function request(method, body, signal) {
+                    const client = window.ApiClient;
+                    const token = client.accessToken();
+                    const userId = client.getCurrentUserId();
+                    if (!token || !userId) throw new Error("Sign in as an administrator to manage these settings.");
+                    const response = await fetch(client.getUrl("JellyDiscover/Settings"), {
+                        method, signal, credentials: "same-origin",
+                        headers: { "X-Emby-Token": token, "Content-Type": "application/json" },
+                        ...(body ? { body: JSON.stringify(body) } : {})
+                    });
+                    if (client.accessToken() !== token || client.getCurrentUserId() !== userId) {
+                        throw new Error("Your session changed. Reopen this settings page.");
+                    }
+                    if (!response.ok) throw new Error(`Settings request failed (HTTP ${response.status}). Administrator access is required to save.`);
+                    return method === "GET" ? response.json() : undefined;
+                }
+
+                function announceOrder(row) {
+                    const position = [...rows.children].indexOf(row) + 1;
+                    status.textContent = `${row.dataset.filter} moved to position ${position} of ${rows.children.length}. Save to apply to everyone.`;
+                }
+
+                function clearDrag() {
+                    if (!drag) return;
+                    const { handle, row, pointerId } = drag;
+                    drag = undefined;
+                    if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+                    handle.style.cursor = "grab";
+                    row.style.opacity = "";
+                    for (const candidate of rows.children) {
+                        candidate.style.boxShadow = "";
+                    }
+                }
+
+                page.addEventListener("keydown", event => {
+                    if (event.key === "Escape" && drag) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        clearDrag();
+                        status.textContent = "Reorder cancelled. No order changes were made.";
+                    }
+                });
+
+                function render(visible) {
+                    clearDrag();
+                    rows.replaceChildren();
+                    const order = [...visible, ...allowed.filter(name => !visible.includes(name))];
+                    for (const name of order) {
+                        const row = document.createElement("div");
+                        row.style.marginBottom = "1em";
+                        row.style.display = "flex";
+                        row.style.alignItems = "center";
+                        row.style.gap = ".75em";
+                        row.style.padding = ".5em";
+                        row.dataset.filter = name;
+                        const label = document.createElement("label");
+                        const checkbox = document.createElement("input");
+                        checkbox.type = "checkbox";
+                        checkbox.checked = visible.includes(name);
+                        checkbox.style.marginRight = ".5em";
+                        label.append(checkbox, document.createTextNode(name));
+                        const handle = document.createElement("button");
+                        handle.type = "button";
+                        handle.className = "emby-button raised";
+                        handle.textContent = "Drag";
+                        handle.setAttribute("aria-label", `Reorder ${name}`);
+                        handle.setAttribute("aria-describedby", "jellyDiscoverReorderHelp");
+                        handle.style.cursor = "grab";
+                        handle.style.touchAction = "none";
+                        handle.style.userSelect = "none";
+                        handle.addEventListener("keydown", event => {
+                            if (fields.disabled || drag || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+                            event.preventDefault();
+                            event.stopPropagation();
+                            const sibling = event.key === "ArrowUp" ? row.previousElementSibling : row.nextElementSibling;
+                            if (!sibling) {
+                                status.textContent = `${name} is already ${event.key === "ArrowUp" ? "first" : "last"}.`;
+                                return;
+                            }
+                            if (event.key === "ArrowUp") rows.insertBefore(row, sibling);
+                            else rows.insertBefore(sibling, row);
+                            handle.focus();
+                            announceOrder(row);
+                        });
+                        handle.addEventListener("pointerdown", event => {
+                            if (fields.disabled || drag || !event.isPrimary || event.button !== 0) return;
+                            event.preventDefault();
+                            handle.focus();
+                            handle.setPointerCapture(event.pointerId);
+                            drag = { row, handle, pointerId: event.pointerId, startY: event.clientY, target: undefined };
+                        });
+                        handle.addEventListener("pointermove", event => {
+                            if (!drag || drag.handle !== handle || drag.pointerId !== event.pointerId) return;
+                            if (fields.disabled) {
+                                clearDrag();
+                                return;
+                            }
+                            if (!drag.started && Math.abs(event.clientY - drag.startY) < 5) return;
+                            drag.started = true;
+                            handle.style.cursor = "grabbing";
+                            row.style.opacity = ".6";
+                            drag.target = undefined;
+                            for (const candidate of rows.children) {
+                                candidate.style.boxShadow = "";
+                                const bounds = candidate.getBoundingClientRect();
+                                if (candidate !== row && event.clientX >= bounds.left && event.clientX <= bounds.right &&
+                                    event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+                                    drag.target = candidate;
+                                    drag.after = event.clientY >= bounds.top + bounds.height / 2;
+                                    candidate.style.boxShadow = `inset 0 ${drag.after ? "-3px" : "3px"} 0 #00a4dc`;
+                                }
+                            }
+                            if (event.clientY < 40) window.scrollBy(0, -20);
+                            else if (event.clientY > window.innerHeight - 40) window.scrollBy(0, 20);
+                        });
+                        handle.addEventListener("pointerup", event => {
+                            if (!drag || drag.handle !== handle || drag.pointerId !== event.pointerId) return;
+                            const { target, after, started } = drag;
+                            clearDrag();
+                            if (fields.disabled || !started || !target) return;
+                            const before = after ? target.nextElementSibling : target;
+                            if (before !== row && row.nextElementSibling !== before) {
+                                rows.insertBefore(row, before);
+                                announceOrder(row);
+                            }
+                            handle.focus();
+                        });
+                        handle.addEventListener("pointercancel", clearDrag);
+                        handle.addEventListener("lostpointercapture", clearDrag);
+                        row.append(handle, label);
+                        rows.append(row);
+                    }
+                }
+
+                async function load() {
+                    clearDrag();
+                    if (controller) controller.abort();
+                    controller = new AbortController();
+                    const id = ++generation;
+                    fields.disabled = true;
+                    behaviorFields.disabled = true;
+                    save.disabled = true;
+                    configuration = undefined;
+                    status.textContent = "Loading server settings...";
+                    try {
+                        const settings = await request("GET", undefined, controller.signal);
+                        if (id !== generation) return;
+                        const visible = settings.VisibleFilters;
+                        const multiple = settings.AllowMultipleSelection ?? true;
+                        const matching = settings.MatchMode ?? "OR";
+                        const initialSelection = settings.DefaultSelection ?? "Title";
+                        if (!Array.isArray(visible) || visible.some(name => !allowed.includes(name)) ||
+                            new Set(visible).size !== visible.length || typeof multiple !== "boolean" ||
+                            !["OR", "AND"].includes(matching) || !allowed.includes(initialSelection)) {
+                            throw new Error("Server returned unsupported filter settings.");
+                        }
+                        configuration = settings;
+                        render(visible);
+                        allowMultiple.checked = multiple;
+                        matchMode.value = matching;
+                        matchMode.disabled = !multiple;
+                        defaultSelection.value = initialSelection;
+                        fields.disabled = false;
+                        behaviorFields.disabled = false;
+                        save.disabled = false;
+                        status.textContent = "Settings apply to all users after reopening Search or refreshing Jellyfin.";
+                    } catch (error) {
+                        if (id !== generation || error.name === "AbortError") return;
+                        status.textContent = `${error.message} Reopen this settings page to retry loading.`;
+                        console.error("[JellyDiscover] Settings load failed.", error);
+                    }
+                }
+
+                form.addEventListener("submit", async event => {
+                    event.preventDefault();
+                    if (!configuration || fields.disabled) return;
+                    clearDrag();
+                    const visible = [...rows.children]
+                        .filter(row => row.querySelector("input").checked)
+                        .map(row => row.dataset.filter);
+                    const id = generation;
+                    fields.disabled = true;
+                    behaviorFields.disabled = true;
+                    save.disabled = true;
+                    status.textContent = "Saving server settings...";
+                    try {
+                        const settings = {
+                            VisibleFilters: visible,
+                            AllowMultipleSelection: allowMultiple.checked,
+                            MatchMode: matchMode.value,
+                            DefaultSelection: defaultSelection.value
+                        };
+                        await request("PUT", settings, controller.signal);
+                        if (id !== generation) return;
+                        configuration = settings;
+                        status.textContent = "Saved for all users. Reopen Search or refresh Jellyfin to see the changes.";
+                    } catch (error) {
+                        if (id !== generation || error.name === "AbortError") return;
+                        status.textContent = error.message;
+                        console.error("[JellyDiscover] Settings save failed.", error);
+                    } finally {
+                        if (id === generation) {
+                            fields.disabled = false;
+                            behaviorFields.disabled = false;
+                            save.disabled = false;
+                        }
+                    }
+                });
+                page.addEventListener("viewshow", load);
+                page.addEventListener("viewhide", () => {
+                    clearDrag();
+                    generation++;
+                    fields.disabled = true;
+                    behaviorFields.disabled = true;
+                    save.disabled = true;
+                    if (controller) controller.abort();
+                });
+            })();
+        </script>
+    </div>
+</body>
+</html>

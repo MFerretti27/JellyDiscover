@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>JellyDiscover integration fixture</title>
+    <style>
+        body { background: #181818; color: #eee; font: 16px sans-serif; margin: 2em; }
+        input { width: 100%; box-sizing: border-box; padding: .8em; font: inherit; }
+        .searchFieldsInner { max-width: 60em; margin: auto; }
+        .padded-left { padding-left: 1em; } .padded-right { padding-right: 1em; }
+        button { font: inherit; padding: .7em; cursor: pointer; }
+    </style>
+</head>
+<body>
+    <h1>JellyDiscover integration fixture (not a live Jellyfin server)</h1>
+    <main id="searchPage">
+        <div class="searchFields">
+            <div class="searchFieldsInner">
+                <label for="searchTextInput">Search</label>
+                <input id="searchTextInput" class="searchfields-txtSearch" type="text">
+            </div>
+        </div>
+        <div class="searchResults">Native search results</div>
+    </main>
+    <script>
+        window.ApiClient = {
+            getCurrentUserId: () => "fixture-user",
+            accessToken: () => "fixture-token",
+            serverId: () => "fixture-server",
+            getUrl: (path, params) => `/jellyfin/${path}?${new URLSearchParams(params)}`
+        };
+    </script>
+    <script src="/jellydiscover.js"></script>
+</body>
+</html>

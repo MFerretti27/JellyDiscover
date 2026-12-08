@@ -1,0 +1,168 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Reflection;
+using System.Security.Claims;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Xml.Serialization;
+using Jellyfin.Plugin.JellyDiscover;
+using Jellyfin.Plugin.JellyDiscover.Configuration;
+using Jellyfin.Plugin.JellyDiscover.Controllers;
+using Jellyfin.Plugin.JellyDiscover.Hosting;
+using MediaBrowser.Common.Api;
+using MediaBrowser.Common.Configuration;
+using MediaBrowser.Model.Serialization;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+var directory = Path.Combine(Path.GetTempPath(), $"jellydiscover-tests-{Guid.NewGuid():N}");
+Directory.CreateDirectory(directory);
+var paths = DispatchProxy.Create<IApplicationPaths, PathsProxy>();
+((PathsProxy)(object)paths).Directory = directory;
+var serializer = DispatchProxy.Create<IXmlSerializer, SerializerProxy>();
+var plugin = new Plugin(paths, serializer);
+var builder = WebApplication.CreateBuilder();
+builder.Logging.ClearProviders();
+builder.WebHost.UseUrls("http://127.0.0.1:0");
+builder.Services.AddControllers().AddApplicationPart(typeof(SettingsController).Assembly);
+builder.Services.AddAuthentication("Fixture").AddScheme<AuthenticationSchemeOptions, FixtureAuthentication>("Fixture", _ => { });
+builder.Services.AddAuthorization(options =>
+    options.AddPolicy(Policies.RequiresElevation, policy => policy.RequireAuthenticatedUser().RequireRole("Admin")));
+await using var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapControllers();
+var checks = 0;
+
+void Check(bool condition, string message)
+{
+    if (!condition) throw new InvalidOperationException(message);
+    checks++;
+}
+
+try
+{
+    var settingsPage = plugin.GetPages().Single();
+    Check(settingsPage.EnableInMainMenu && settingsPage.MenuSection == "plugins"
+        && settingsPage.DisplayName == "JellyDiscover" && settingsPage.MenuIcon == "search",
+        "Settings link is registered in the dashboard Plugins menu");
+    Check(typeof(Plugin).Assembly.GetManifestResourceNames().Contains(settingsPage.EmbeddedResourcePath),
+        "Dashboard settings link references an embedded page");
+    Check(plugin.Configuration.VisibleFilters.SequenceEqual(["Title", "Genre", "Tag", "Actor", "Director", "Studio", "Collection", "Artist", "Album", "Language"]), "Default filters");
+    Check(plugin.Configuration.AllowMultipleSelection && plugin.Configuration.MatchMode == "OR", "Existing configuration defaults to multiple OR");
+    Check(plugin.Configuration.DefaultSelection == "Title", "Initial default selection is Title");
+    Check(!PluginConfiguration.IsValid(["Title", "Title"]), "Duplicate filters rejected");
+    Check(!PluginConfiguration.IsValid(["Unknown"]), "Unknown filters rejected");
+    Check(!PluginConfiguration.IsValid(null), "Null filters rejected");
+    await app.StartAsync();
+    Check(typeof(Plugin).Assembly.GetManifestResourceNames().Contains("Jellyfin.Plugin.JellyDiscover.Web.jellydiscover.js"),
+        "Web client script is embedded in the plugin assembly");
+    Check(new PluginServiceRegistrator() is not null,
+        "Startup service registrator is available");
+    using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+    using var clientScript = await client.GetAsync("/JellyDiscover/Client.js");
+    Check(clientScript.StatusCode == HttpStatusCode.OK && clientScript.Content.Headers.ContentType?.MediaType == "application/javascript",
+        "Public embedded client script endpoint is available");
+    using var anonymous = await client.GetAsync("/JellyDiscover/Settings");
+    Check(anonymous.StatusCode == HttpStatusCode.Unauthorized, "Anonymous reads must require authentication");
+    client.DefaultRequestHeaders.Add("X-Fixture-Role", "Reader");
+    var read = await client.GetFromJsonAsync<SearchSettings>("/JellyDiscover/Settings");
+    Check(read?.VisibleFilters?.Length == 10, "Ordinary users can read search settings");
+    using var denied = await client.PutAsJsonAsync("/JellyDiscover/Settings", new SearchSettings { VisibleFilters = ["Actor"] });
+    Check(denied.StatusCode == HttpStatusCode.Forbidden, "Ordinary users cannot change settings");
+    Check(plugin.Configuration.VisibleFilters.Length == 10, "Denied write leaves settings untouched");
+    client.DefaultRequestHeaders.Remove("X-Fixture-Role");
+    client.DefaultRequestHeaders.Add("X-Fixture-Role", "Admin");
+    foreach (var invalid in new string[]?[] { null, ["Title", "Title"], ["Unknown"] })
+    {
+        using var response = await client.PutAsJsonAsync("/JellyDiscover/Settings", new SearchSettings { VisibleFilters = invalid });
+        Check(response.StatusCode == HttpStatusCode.BadRequest, "Invalid admin update must return 400");
+    }
+    using var invalidMode = await client.PutAsJsonAsync("/JellyDiscover/Settings",
+        new SearchSettings { VisibleFilters = ["Title"], MatchMode = "XOR" });
+    Check(invalidMode.StatusCode == HttpStatusCode.BadRequest, "Invalid matching behavior rejected");
+    using var invalidDefault = await client.PutAsJsonAsync("/JellyDiscover/Settings",
+        new SearchSettings { VisibleFilters = ["Title"], DefaultSelection = "Unknown" });
+    Check(invalidDefault.StatusCode == HttpStatusCode.BadRequest, "Invalid default selection rejected");
+    using var saved = await client.PutAsJsonAsync("/JellyDiscover/Settings", new SearchSettings
+    {
+        VisibleFilters = ["Director", "Tag", "Title"], AllowMultipleSelection = false, MatchMode = "AND", DefaultSelection = "Tag"
+    });
+    Check(saved.StatusCode == HttpStatusCode.NoContent, "Admin update succeeds");
+    Check(File.Exists(plugin.ConfigurationFilePath), "Configuration is persisted to disk");
+    var restarted = new Plugin(paths, serializer);
+    Check(restarted.Configuration.VisibleFilters.SequenceEqual(["Director", "Tag", "Title"]), "Order and visibility survive plugin restart");
+    Check(!restarted.Configuration.AllowMultipleSelection && restarted.Configuration.MatchMode == "AND", "Selection behavior survives restart");
+    Check(restarted.Configuration.DefaultSelection == "Tag", "Default selection survives restart");
+    read = await client.GetFromJsonAsync<SearchSettings>("/JellyDiscover/Settings");
+    Check(read?.VisibleFilters?.SequenceEqual(["Director", "Tag", "Title"]) == true, "Endpoint exposes saved order");
+    Check(read?.AllowMultipleSelection == false && read.MatchMode == "AND", "Endpoint exposes selection behavior");
+    Check(read?.DefaultSelection == "Tag", "Endpoint exposes default selection");
+    using var allHidden = await client.PutAsJsonAsync("/JellyDiscover/Settings", new SearchSettings { VisibleFilters = [] });
+    Check(allHidden.StatusCode == HttpStatusCode.NoContent, "Administrator can hide every button");
+    Check(new Plugin(paths, serializer).Configuration.VisibleFilters.Length == 0, "All-hidden settings survive restart");
+    try
+    {
+        Plugin.Instance!.UpdateConfiguration(new PluginConfiguration { VisibleFilters = ["Bad"] });
+        throw new InvalidOperationException("Native plugin update must reject invalid settings");
+    }
+    catch (ArgumentException)
+    {
+        checks++;
+    }
+    Console.WriteLine($"All {checks} server settings checks passed (HTTP authorization, validation, persistence and restart).");
+}
+finally
+{
+    await app.StopAsync();
+    Directory.Delete(directory, true);
+}
+
+public class PathsProxy : DispatchProxy
+{
+    public string Directory { get; set; } = "";
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+        targetMethod?.ReturnType == typeof(string) ? Directory : throw new NotSupportedException(targetMethod?.Name);
+}
+
+public class SerializerProxy : DispatchProxy
+{
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        if (targetMethod?.Name == "SerializeToFile")
+        {
+            var value = args![0]!;
+            using var stream = File.Create((string)args[1]!);
+            new XmlSerializer(value.GetType()).Serialize(stream, value);
+            return null;
+        }
+        if (targetMethod?.Name == "DeserializeFromFile")
+        {
+            using var stream = File.OpenRead((string)args![1]!);
+            return new XmlSerializer((Type)args[0]!).Deserialize(stream);
+        }
+        throw new NotSupportedException(targetMethod?.Name);
+    }
+}
+
+public sealed class FixtureAuthentication : AuthenticationHandler<AuthenticationSchemeOptions>
+{
+    public FixtureAuthentication(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder)
+        : base(options, logger, encoder)
+    {
+    }
+
+    protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+    {
+        var role = Request.Headers["X-Fixture-Role"].ToString();
+        if (role is not ("Admin" or "Reader")) return Task.FromResult(AuthenticateResult.NoResult());
+        var identity = new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, "fixture-user"), new Claim(ClaimTypes.Role, role)], Scheme.Name);
+        return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name)));
+    }
+}
