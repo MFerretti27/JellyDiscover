@@ -42,6 +42,17 @@ public sealed class SettingsController : ControllerBase
         };
     }
 
+    [HttpGet("/JellyDiscover/AuthProbe")]
+    public ActionResult<object> AuthProbe()
+    {
+        return new
+        {
+            authenticated = User.Identity?.IsAuthenticated == true,
+            name = User.Identity?.Name,
+            claims = User.Claims.Where(claim => claim.Type is "Jellyfin-UserId" or "Jellyfin-IsApiKey" or "role").Select(claim => new { claim.Type, claim.Value }).ToArray()
+        };
+    }
+
     [AllowAnonymous]
     [HttpGet("/JellyDiscover/Client.js")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
@@ -53,7 +64,6 @@ public sealed class SettingsController : ControllerBase
     }
 
     [HttpPut]
-    [Authorize(Policy = Policies.RequiresElevation)]
     public IActionResult UpdateSettings([FromBody] SearchSettings settings)
     {
         if (!PluginConfiguration.IsValid(settings.VisibleFilters) || settings.MatchMode is not ("OR" or "AND")

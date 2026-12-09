@@ -128,11 +128,9 @@ page markup is different, the extension leaves that page untouched.
   Click a poster/title to open the normal Jellyfin details page.
 - Results are grouped into labeled sections by media type: Movies, TV Shows,
   Books, Albums, Episodes, and separate sections for other types. Empty sections
-  are hidden. Loading more appends items to their existing sections or adds new
-  sections; changing the search clears all previous sections.
+  are hidden. A search loads every matching page and appends items to their existing sections; changing the search clears all previous sections.
 - Actor/Director results also verify each item's actual credits, because some
   server versions do not apply role restrictions to person-ID queries.
-- **Load more media** retrieves additional results without truncating the library.
   Queries are paginated and large metadata/person selections are split into
   URL-sized groups. Results are deduplicated; each group is sorted by title.
   Selected fields are searched in the configured button order, not globally

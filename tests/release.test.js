@@ -31,7 +31,7 @@ test("manifest contains matching GUID, version, ABI, download URL and archive ch
     const { createManifest } = await tooling;
     const [plugin] = createManifest(options);
     assert.equal(plugin.guid, "8e50e629-69b9-4cd0-9917-6716e0d78ca5");
-    assert.match(plugin.description, /JavaScript Injector/);
+    assert.match(plugin.description, /automatically injects/);
     assert.deepEqual(plugin.versions[0], {
         version: "1.1.0.0",
         changelog: "JellyDiscover 1.1.0. [Release notes and installation instructions](https://github.com/MFerretti27/JellyDiscover/releases/tag/v1.1.0).",

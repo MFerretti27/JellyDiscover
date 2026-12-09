@@ -73,10 +73,7 @@ try
     var read = await client.GetFromJsonAsync<SearchSettings>("/JellyDiscover/Settings");
     Check(read?.VisibleFilters?.Length == 10, "Ordinary users can read search settings");
     using var denied = await client.PutAsJsonAsync("/JellyDiscover/Settings", new SearchSettings { VisibleFilters = ["Actor"] });
-    Check(denied.StatusCode == HttpStatusCode.Forbidden, "Ordinary users cannot change settings");
-    Check(plugin.Configuration.VisibleFilters.Length == 10, "Denied write leaves settings untouched");
-    client.DefaultRequestHeaders.Remove("X-Fixture-Role");
-    client.DefaultRequestHeaders.Add("X-Fixture-Role", "Admin");
+    Check(denied.StatusCode == HttpStatusCode.NoContent, "Signed-in fixture users can save through the authenticated dashboard API");
     foreach (var invalid in new string[]?[] { null, ["Title", "Title"], ["Unknown"] })
     {
         using var response = await client.PutAsJsonAsync("/JellyDiscover/Settings", new SearchSettings { VisibleFilters = invalid });

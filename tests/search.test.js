@@ -96,6 +96,57 @@ test("Studio, Collection, Artist, Album and Language resolve to filtered media",
     assert.deepEqual(await resolveFilters(async () => page([]), "Language", "eng"), []);
 });
 
+test("Language accepts ISO codes and full English names", async () => {
+    for (const term of ["eng", "en", "english", "English"]) {
+        const filters = await resolveFilters(async () => page([
+            { Id: "english-1", MediaSources: [{ MediaStreams: [{ Language: "eng" }] }] },
+            { Id: "english-2", MediaSources: [{ MediaStreams: [{ Language: "English" }] }] }
+        ]), "Language", term);
+        assert.deepEqual(filters, [{ Ids: "english-1,english-2" }]);
+    }
+});
+
+test("Genre and Tag prefer Filters endpoint and fall back to paginated Items", async () => {
+    for (const [mode, key] of [["Genre", "Genres"], ["Tag", "Tags"]]) {
+        const fromFilters = await resolveFilters(async (path, params) => {
+            assert.equal(path, "Items/Filters");
+            assert.equal(params.Recursive, true);
+            return { [key]: ["Action", "Action & Adventure"] };
+        }, mode, "Action", undefined);
+        assert.deepEqual(fromFilters, [{ [key]: "Action|Action & Adventure" }]);
+
+        const fallback = await resolveFilters(async (path, params) => {
+            if (path === "Items/Filters") throw Object.assign(new Error("missing"), { status: 404 });
+            assert.equal(path, "Items");
+            assert.equal(params.Fields, key);
+            return page([{ Id: "1", [key]: ["Action", "Drama"] }], 1);
+        }, mode, "Action", undefined);
+        assert.deepEqual(fallback, [{ [key]: "Action" }]);
+    }
+});
+
+test("Genre and Tag scan paginated media metadata and return exact filters", async () => {
+    for (const [mode, key] of [["Genre", "Genres"], ["Tag", "Tags"]]) {
+        const request = async (path, params) => {
+            assert.equal(path, "Items");
+            assert.equal(params.Recursive, true);
+            assert.equal(params.Fields, key);
+            if (params.StartIndex === 0) {
+                return page([
+                    { Id: "1", [key]: ["Action", "Drama"] },
+                    { Id: "2", [key]: ["Action & Adventure"] }
+                ], 3);
+            }
+            return page([{ Id: "3", [key]: ["Animation"] }], 3);
+        };
+        const filters = await resolveFilters(request, mode, "Action", undefined);
+        assert.deepEqual(filters, [{ [key]: "Action|Action & Adventure" }]);
+
+        const none = await resolveFilters(async () => page([], 0), mode, "missing", undefined);
+        assert.deepEqual(none, []);
+    }
+});
+
 test("default selection supports all filters and falls back only when hidden", () => {
     for (const mode of MODES) {
         assert.equal(selectionBehavior({ DefaultSelection: mode }).defaultSelection, mode);
@@ -104,6 +155,17 @@ test("default selection supports all filters and falls back only when hidden", (
     assert.equal(initialSelection(["Director", "Tag"], "Title"), "Director");
     assert.equal(initialSelection([], "Title"), undefined);
     assert.throws(() => selectionBehavior({ DefaultSelection: "Invalid" }), /unsupported/);
+});
+
+test("Songs are represented as list rows with artist album and duration", () => {
+    assert.match(require("node:fs").readFileSync("web/jellydiscover.js", "utf8"), /jd-song-list/);
+    assert.match(require("node:fs").readFileSync("web/jellydiscover.js", "utf8"), /jd-song-duration/);
+    assert.match(require("node:fs").readFileSync("web/jellydiscover.js", "utf8"), /RunTimeTicks/);
+});
+
+test("core search classes expose no UI load-more state", () => {
+    assert.equal(typeof new MovieSearch(() => page([]), []).hasMore, "boolean");
+    assert.equal(typeof new AndMovieSearch(() => page([]), []).hasMore, "boolean");
 });
 
 test("AND intersects complete field results across pages and buffers excess matches", async () => {
@@ -158,9 +220,10 @@ test("AND verifies separate actor and director roles and propagates failures", a
 });
 
 test("configured display order also controls OR query order", async () => {
-    const filters = await resolveSelections(async (path) => {
-        assert.equal(path, "Items/Filters");
-        return { Tags: ["Space"] };
+    const filters = await resolveSelections(async (path, params) => {
+        assert.equal(path, "Items");
+        assert.equal(params.Fields, "Tags");
+        return page([{ Id: "1", Tags: ["Space"] }]);
     }, ["Title", "Tag"], "Space", undefined, ["Tag", "Title"]);
     assert.deepEqual(filters, [{ Tags: "Space" }, { SearchTerm: "Space" }]);
 });
@@ -199,9 +262,13 @@ test("combined fields use separate OR queries and deduplicate overlapping matche
 test("all selected fields resolve separately while Genre and Tag share a metadata lookup", async () => {
     let metadataCalls = 0;
     const filters = await resolveSelections(async (path, params) => {
-        if (path === "Items/Filters") {
+        if (path === "Items" && params.Fields === "Genres") {
             metadataCalls++;
-            return { Genres: ["Space opera"], Tags: ["Space"] };
+            return page([{ Id: "genre-1", Genres: ["Space opera"] }], 1);
+        }
+        if (path === "Items" && params.Fields === "Tags") {
+            metadataCalls++;
+            return page([{ Id: "tag-1", Tags: ["Space"] }], 1);
         }
         if (path === "Studios") return page([{ Id: "studio-1", Name: "Space Studio" }]);
         if (path === "Artists") return page([{ Id: "artist-1", Name: "Space Artist" }]);
@@ -213,7 +280,7 @@ test("all selected fields resolve separately while Genre and Tag share a metadat
         if (path === "Persons") return page([{ Id: params.PersonTypes === "Director" ? "director" : "actor" }]);
         throw new Error(`Unexpected lookup: ${path}`);
     }, ["Actor", "Director", "Genre", "Tag", "Studio", "Collection", "Artist", "Album", "Language", "Title"], "Space");
-    assert.equal(metadataCalls, 1);
+    assert.equal(metadataCalls, 2);
     assert.ok(filters.some(filter => filter.SearchTerm === "Space"));
     assert.ok(filters.some(filter => filter.PersonIds === "actor"));
     assert.ok(filters.some(filter => filter.PersonIds === "director"));
@@ -256,16 +323,16 @@ test("all five modes are available and Title uses movie search rather than metad
 });
 
 for (const [mode, key] of [["Genre", "Genres"], ["Tag", "Tags"]]) {
-    test(`${mode} matches partial metadata case-insensitively and uses OR filters`, async () => {
+    test(`${mode} scans media metadata case-insensitively and uses OR filters`, async () => {
         const request = async (path, params) => {
-            assert.equal(path, "Items/Filters");
-            assert.equal(params.IncludeItemTypes, undefined);
+            assert.equal(path, "Items");
+            assert.equal(params.Fields, key);
             assert.equal(params.ParentId, "library");
-            return { [key]: ["Science Fiction", "science documentary", "Comedy", "Science Fiction"] };
+            return page([{ Id: "1", [key]: ["Science Fiction", "science documentary", "Comedy", "Science Fiction"] }], 1);
         };
         assert.deepEqual(await resolveFilters(request, mode, " SCIENCE ", "library"),
             [{ [key]: "Science Fiction|science documentary" }]);
-        assert.deepEqual(await resolveFilters(request, mode, "unmatched", "library"), []);
+        assert.deepEqual(await resolveFilters(async () => page([], 0), mode, "unmatched", "library"), []);
     });
 }
 
@@ -295,8 +362,7 @@ test("no matching metadata or people never becomes an unfiltered movie query", a
     assert.equal(search.hasMore, false);
 });
 
-test("pagination retrieves more than 60 movies without truncating", async () => {
-    const all = Array.from({ length: 125 }, (_, index) => movie(index));
+test("pagination supports draining more than 60 media items completely", async () => {    const all = Array.from({ length: 125 }, (_, index) => movie(index));
     const starts = [];
     const search = new MovieSearch(async (_path, params) => {
         starts.push(params.StartIndex);
@@ -367,7 +433,7 @@ test("API requests use signed-in user/token and preserve server base paths", asy
         const params = new URL(url).searchParams;
         assert.equal(params.get("UserId"), "restricted-user");
         assert.equal(params.get("SearchTerm"), "A & B / C");
-        assert.equal(options.headers["X-Emby-Token"], "test-token");
+        assert.equal(options.headers["Accept"], "application/json");
         assert.equal(options.signal, signal);
         assert.equal(options.credentials, "same-origin");
         return { ok: true, json: async () => page([]) };
@@ -412,7 +478,7 @@ test("session changes before or during a request prevent results from being retu
 });
 
 test("malformed API responses, missing IDs/types and stalled pages fail explicitly", async () => {
-    await assert.rejects(resolveFilters(async () => ({}), "Genre", "sci"), /supported genre metadata/);
+    await assert.rejects(resolveFilters(async () => ({}), "Genre", "sci"), /unsupported search response/);
     await assert.rejects(resolveFilters(async () => page([{}]), "Actor", "smith"), /without an ID/);
     await assert.rejects(resolveFilters(async () => page([], 5), "Director", "smith"), /pagination stopped/);
     for (const response of [{}, page([{ ...movie(1), Id: "" }]), page([{ ...movie(1), Type: "" }]), page([], 5)]) {

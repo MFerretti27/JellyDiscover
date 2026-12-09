@@ -71,17 +71,28 @@
             if (client.getCurrentUserId() !== userId || client.accessToken() !== token) {
                 throw new Error("Your Jellyfin session changed. Please search again.");
             }
-            const response = await fetcher(client.getUrl(path, { ...params, UserId: userId }), {
-                headers: { "X-Emby-Token": token },
-                signal,
-                credentials: "same-origin"
-            });
-            if (!response.ok) {
+            const url = typeof client.getUrl === "function"
+                ? client.getUrl(path, { ...params, UserId: userId })
+                : `${window.location.origin}/${path}?${new URLSearchParams({ ...params, UserId: userId })}`;
+            let response;
+            if (typeof client.ajax === "function") {
+                response = await client.ajax({ type: "GET", url, dataType: "json", headers: { "Accept": "application/json" }, signal });
+            } else {
+                response = await fetcher(url, {
+                    headers: { "Accept": "application/json" },
+                    signal,
+                    credentials: "same-origin"
+                });
+            }
+            if (response && response.status === 401) {
+                throw new Error("Jellyfin authentication expired or the token is not authorized. Sign in again and reopen Search.");
+            }
+            if (response && typeof response.status === "number" && !response.ok) {
                 const error = new Error(`Jellyfin search failed (HTTP ${response.status}).`);
                 error.status = response.status;
                 throw error;
             }
-            const result = await response.json();
+            const result = typeof response?.json === "function" ? await response.json() : response;
             signal.throwIfAborted();
             if (client.getCurrentUserId() !== userId || client.accessToken() !== token) {
                 throw new Error("Your Jellyfin session changed. Please search again.");
@@ -90,6 +101,20 @@
         };
     }
 
+    const LANGUAGE_ALIASES = new Map([
+        ["eng", ["eng", "en", "english"]], ["en", ["eng", "en", "english"]], ["english", ["eng", "en", "english"]],
+        ["spa", ["spa", "es", "spanish"]], ["es", ["spa", "es", "spanish"]], ["spanish", ["spa", "es", "spanish"]],
+        ["fre", ["fre", "fra", "fr", "french"]], ["fra", ["fre", "fra", "fr", "french"]], ["fr", ["fre", "fra", "fr", "french"]], ["french", ["fre", "fra", "fr", "french"]],
+        ["deu", ["deu", "ger", "de", "german"]], ["ger", ["deu", "ger", "de", "german"]], ["de", ["deu", "ger", "de", "german"]], ["german", ["deu", "ger", "de", "german"]],
+        ["ita", ["ita", "it", "italian"]], ["it", ["ita", "it", "italian"]], ["italian", ["ita", "it", "italian"]],
+        ["por", ["por", "pt", "portuguese"]], ["pt", ["por", "pt", "portuguese"]], ["portuguese", ["por", "pt", "portuguese"]],
+        ["jpn", ["jpn", "ja", "japanese"]], ["ja", ["jpn", "ja", "japanese"]], ["japanese", ["jpn", "ja", "japanese"]],
+        ["kor", ["kor", "ko", "korean"]], ["ko", ["kor", "ko", "korean"]], ["korean", ["kor", "ko", "korean"]],
+        ["chi", ["chi", "zho", "zh", "chinese"]], ["zho", ["chi", "zho", "zh", "chinese"]], ["zh", ["chi", "zho", "zh", "chinese"]], ["chinese", ["chi", "zho", "zh", "chinese"]],
+        ["rus", ["rus", "ru", "russian"]], ["ru", ["rus", "ru", "russian"]], ["russian", ["rus", "ru", "russian"]],
+        ["ara", ["ara", "ar", "arabic"]], ["ar", ["ara", "ar", "arabic"]], ["arabic", ["ara", "ar", "arabic"]]
+    ]);
+
     async function resolveFilters(request, mode, term, parentId) {
         if (!MODES.includes(mode)) throw new Error("Unknown media search filter.");
         if (!term.trim()) throw new Error("Enter a search term.");
@@ -97,13 +122,50 @@
         if (mode === "Title") return [{ SearchTerm: term.trim() }];
         if (mode === "Genre" || mode === "Tag") {
             const key = mode === "Genre" ? "Genres" : "Tags";
-            const data = await request("Items/Filters", scope);
-            if (!data || !Array.isArray(data[key]) || data[key].some(value => typeof value !== "string")) {
-                throw new Error(`Jellyfin did not return supported ${mode.toLowerCase()} metadata.`);
-            }
             const needle = term.trim().toLocaleLowerCase();
-            return splitValues(data[key].filter(value => value.toLocaleLowerCase().includes(needle)), "|")
-                .map(value => ({ [key]: value }));
+            const matches = new Set();
+
+            try {
+                const filters = await request("Items/Filters", {
+                    ...scope,
+                    Recursive: true,
+                    IncludeItemTypes: "Movie,Series,Episode,Video,MusicVideo"
+                });
+                if (filters && Array.isArray(filters[key])) {
+                    for (const value of filters[key]) {
+                        if (typeof value === "string" && value.toLocaleLowerCase().includes(needle)) matches.add(value);
+                    }
+                }
+            } catch (error) {
+                if (error.status && error.status !== 400 && error.status !== 404) throw error;
+            }
+
+            if (!matches.size) {
+                let startIndex = 0;
+                while (true) {
+                    const data = validatePage(await request("Items", {
+                        ...scope,
+                        Recursive: true,
+                        Fields: key,
+                        StartIndex: startIndex,
+                        Limit: 500,
+                        EnableImages: false,
+                        EnableTotalRecordCount: true
+                    }));
+                    for (const item of data.Items) {
+                        if (!item || !Array.isArray(item[key])) continue;
+                        for (const value of item[key]) {
+                            if (typeof value === "string" && value.toLocaleLowerCase().includes(needle)) matches.add(value);
+                        }
+                    }
+                    startIndex += data.Items.length;
+                    if (startIndex >= data.TotalRecordCount) break;
+                    if (!data.Items.length) throw new Error(`Jellyfin ${mode.toLowerCase()} pagination stopped before completion.`);
+                }
+            }
+
+            if (!matches.size) return [];
+            return splitValues([...matches], "|").map(value => ({ [key]: value }));
         }
         if (mode === "Studio") {
             const needle = term.trim().toLocaleLowerCase();
@@ -213,7 +275,11 @@
                     for (const stream of item.MediaStreams || []) {
                         if (stream && typeof stream.Language === "string" && stream.Language) languages.add(stream.Language);
                     }
-                    if ([...languages].some(language => language.toLocaleLowerCase().includes(needle))) ids.push(item.Id);
+                    const aliases = LANGUAGE_ALIASES.get(needle) || [needle];
+                    if ([...languages].some(language => {
+                        const normalized = language.trim().toLocaleLowerCase();
+                        return aliases.some(alias => normalized === alias || normalized.includes(alias) || alias.includes(normalized));
+                    })) ids.push(item.Id);
                 }
                 startIndex += data.Items.length;
                 if (startIndex >= data.TotalRecordCount) break;
@@ -438,12 +504,20 @@
         .jd-media-section { margin-top: 1.5em; }
         .jd-section-title { text-align: left; margin: 0 0 .8em; }
         .jd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 1.2em; }
+        .jd-song-list { display: flex; flex-direction: column; border: 1px solid #333; border-radius: 8px; overflow: hidden; background: rgba(255,255,255,.025); }
+        .jd-song-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(180px,.35fr) 48px; align-items: center; min-height: 56px; padding: 8px 14px; border-bottom: 1px solid #2b2b2b; text-decoration: none; color: inherit; }
+        .jd-song-row:last-child { border-bottom: 0; }
+        .jd-song-row:hover { background: rgba(255,255,255,.05); }
+        .jd-song-title { font-weight: 600; }
+        .jd-song-artist { color: #aaa; font-size: .9em; margin-top: 3px; }
+        .jd-song-album { color: #bbb; font-size: .92em; }
+        .jd-song-duration { text-align: right; color: #bbb; font-size: .9em; }
+        @media (max-width: 600px) { .jd-song-row { grid-template-columns: minmax(0,1fr) 48px; } .jd-song-album { display: none; } }
         .jd-card { color: inherit; text-decoration: none; min-width: 0; }
         .jd-poster { width: 100%; aspect-ratio: 2 / 3; object-fit: cover; border-radius: .4em; }
         .jd-placeholder { display: flex; align-items: center; justify-content: center; background: #333;
             text-align: center; box-sizing: border-box; padding: 1em; }
         .jd-title { display: block; margin-top: .5em; overflow-wrap: anywhere; }
-        .jd-more { margin-top: 1.5em; }
     `;
     document.head.append(style);
 
@@ -483,10 +557,7 @@
         status.setAttribute("aria-live", "polite");
         const groups = element("div", "jd-groups");
         const sections = new Map();
-        const more = element("button", "jd-more emby-button raised", "Load more media");
-        more.type = "button";
-        more.hidden = true;
-        results.append(status, groups, more);
+        results.append(status, groups);
         fields.after(results);
 
         let visibleModes = [];
@@ -544,6 +615,31 @@
             sections.clear();
         }
 
+        function formatSongDuration(ticks) {
+            if (!Number.isFinite(ticks) || ticks <= 0) return "";
+            const seconds = Math.round(ticks / 10000000);
+            const hours = Math.floor(seconds / 3600);
+            const minutes = Math.floor((seconds % 3600) / 60);
+            const remaining = seconds % 60;
+            return hours
+                ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}`
+                : `${minutes}:${String(remaining).padStart(2, "0")}`;
+        }
+
+        function showSong(song, client) {
+            const params = new URLSearchParams({ id: song.Id, serverId: client.serverId() });
+            const row = element("a", "jd-song-row");
+            row.href = `#/details?${params}`;
+            const titleBlock = element("div");
+            titleBlock.append(element("div", "jd-song-title", song.Name));
+            const artist = song.AlbumArtist || (Array.isArray(song.Artists) ? song.Artists.join(", ") : "") || song.Artist || "";
+            titleBlock.append(element("div", "jd-song-artist", artist));
+            const album = element("div", "jd-song-album", song.Album || "");
+            const duration = element("div", "jd-song-duration", formatSongDuration(song.RunTimeTicks));
+            row.append(titleBlock, album, duration);
+            return row;
+        }
+
         function appendMedia(items, client) {
             for (const group of groupMedia(items)) {
                 let section = sections.get(group.type);
@@ -552,43 +648,45 @@
                     container.dataset.mediaType = group.type;
                     container.setAttribute("aria-label", group.label);
                     const heading = element("h2", "jd-section-title", group.label);
-                    const grid = element("div", "jd-grid");
-                    container.append(heading, grid);
+                    const content = group.type === "Audio"
+                        ? element("div", "jd-song-list")
+                        : element("div", "jd-grid");
+                    container.append(heading, content);
                     const next = [...groups.children].find(child =>
                         compareMediaTypes(group.type, child.dataset.mediaType) < 0);
                     groups.insertBefore(container, next || null);
-                    section = { grid };
+                    section = { content };
                     sections.set(group.type, section);
                 }
-                section.grid.append(...group.items.map(item => showMovie(item, client)));
+                if (group.type === "Audio") {
+                    section.content.append(...group.items.map(item => showSong(item, client)));
+                } else {
+                    section.content.append(...group.items.map(item => showMovie(item, client)));
+                }
             }
         }
 
-        async function loadMore(id, client, append) {
-            more.disabled = true;
+        async function loadAll(id, client) {
             results.setAttribute("aria-busy", "true");
             status.textContent = "Searching media...";
+            clearResults();
             try {
-                const movies = await search.next();
+                while (search.hasMore) {
+                    const movies = await search.next();
+                    if (id !== generation) return;
+                    appendMedia(movies, client);
+                    displayed += movies.length;
+                }
                 if (id !== generation) return;
-                if (!append) clearResults();
-                appendMedia(movies, client);
-                displayed += movies.length;
                 status.textContent = displayed
                     ? `${displayed} media item${displayed === 1 ? "" : "s"} shown for ${modeLabel()} "${input.value.trim()}".`
                     : `No media found for ${modeLabel()} "${input.value.trim()}".`;
-                more.hidden = !search.hasMore;
             } catch (error) {
                 if (id !== generation || error.name === "AbortError") return;
                 status.textContent = `JellyDiscover: ${error.message} Change the search or choose a filter to retry.`;
                 console.error("[JellyDiscover] Media search failed.", error);
-                // A failed page may already have advanced its cursor; retry from a new search.
-                more.hidden = true;
             } finally {
-                if (id === generation) {
-                    more.disabled = false;
-                    results.setAttribute("aria-busy", "false");
-                }
+                if (id === generation) results.setAttribute("aria-busy", "false");
             }
         }
 
@@ -621,7 +719,7 @@
                 search = matchMode === "AND" && groups.length > 1
                     ? new AndMovieSearch(request, groups, currentScope())
                     : new MovieSearch(request, groups.flat(), currentScope());
-                await loadMore(id, client, false);
+                await loadAll(id, client);
             } catch (error) {
                 if (id !== generation || error.name === "AbortError") return;
                 results.setAttribute("aria-busy", "false");
@@ -639,7 +737,6 @@
             search = undefined;
             displayed = 0;
             clearResults();
-            more.hidden = true;
             results.setAttribute("aria-busy", "true");
             status.textContent = input.value.trim() ? "Searching media..." : idleMessage();
             timer = setTimeout(() => run(id), immediate ? 0 : 350);
@@ -704,8 +801,7 @@
                 generation++;
                 search = undefined;
                 clearResults();
-                more.hidden = true;
-                status.textContent = "";
+                    status.textContent = "";
                 results.setAttribute("aria-busy", "false");
             }
         };
@@ -719,9 +815,6 @@
         input.addEventListener("input", onInput);
         input.addEventListener("compositionend", onCompositionEnd);
         input.addEventListener("keydown", onKey);
-        more.addEventListener("click", () => {
-            if (search && !more.disabled) loadMore(generation, window.ApiClient, true);
-        });
 
         initializeSettings();
         return {
